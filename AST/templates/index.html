@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Genrify · MTG-Jamendo genre classification</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  </head>
+  <body>
+    <main class="card">
+      <p class="eyebrow">GENRIFY</p>
+      <h1>Classify uploaded audio</h1>
+      <p class="intro">Upload a song to see which MTG-Jamendo genres it most closely matches.</p>
+
+      {% if error %}
+        <div class="message error">{{ error }}</div>
+      {% endif %}
+      {% for error in errors or [] %}
+        <div class="message error">{{ error }}</div>
+      {% endfor %}
+
+      <form action="{{ url_for('process_uploads') }}" method="post" enctype="multipart/form-data">
+        <label class="dropzone" for="audio">
+          <strong>Choose music to classify</strong>
+          <span>WAV, MP3, FLAC, OGG, M4A, or OPUS · up to {{ max_upload_mb }} MB each</span>
+          <input id="audio" name="audio" type="file" accept=".wav,.mp3,.flac,.ogg,.m4a,.opus,audio/*" multiple required>
+        </label>
+        <button type="submit">Classify music</button>
+      </form>
+
+      {% if results %}
+        <section class="results">
+          <h2>MTG-Jamendo genre predictions</h2>
+          {% for result in results %}
+            <div class="result">
+              <span>{{ result.name }}</span>
+              <span class="shape">{{ result.shape }}</span>
+              {% if result.genres %}
+                <div class="genres">
+                  <strong>Top genre tags</strong>
+                  {% for genre, confidence in result.genres %}
+                    <div class="genre-row">
+                      <span>{{ loop.index }}. {{ genre }}</span>
+                      <span>{{ "%.1f"|format(confidence * 100) }}%</span>
+                    </div>
+                  {% endfor %}
+                </div>
+              {% else %}
+                <small>Train the MTG-Jamendo AST model to enable genre predictions.</small>
+              {% endif %}
+              <small>{{ result.output }}</small>
+            </div>
+          {% endfor %}
+        </section>
+      {% endif %}
+    </main>
+  </body>
+</html>
