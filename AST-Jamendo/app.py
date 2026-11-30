@@ -11,7 +11,7 @@ from flask import Flask, render_template, request
 from werkzeug.datastructures import FileStorage
 from werkzeug.utils import secure_filename
 
-from audio_pipeline import AudioConfig, AudioPreprocessor, SUPPORTED_EXTENSIONS
+from audio_pipeline import AudioPreprocessor, SUPPORTED_EXTENSIONS
 
 if TYPE_CHECKING:
     from model import GenreClassifier
@@ -28,10 +28,10 @@ def create_app() -> Flask:
     app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
     app.config["UPLOAD_FOLDER"] = UPLOAD_DIR
     app.config["PROCESSED_FOLDER"] = PROCESSED_DIR
-    processor = AudioPreprocessor(AudioConfig())
     from model import GenreClassifier
 
     classifier = GenreClassifier()
+    processor = classifier.audio_processor
 
     @app.get("/")
     def index():
@@ -88,11 +88,9 @@ def _process_upload(
                 f"{original_name} exceeds the {app.config['MAX_CONTENT_LENGTH'] // (1024 * 1024)} MB limit."
             )
         spectrogram = processor.process(temporary_path)
-        waveform = processor.process_waveform(temporary_path)
         torch.save(
             {
                 "spectrogram": spectrogram,
-                "waveform": waveform,
                 "source": original_name,
                 "config": processor.config.__dict__,
             },
@@ -107,7 +105,7 @@ def _process_upload(
         "name": original_name,
         "output": output_path.name,
         "shape": " × ".join(str(value) for value in spectrogram.shape),
-        "genres": classifier.predict_top_k(spectrogram, waveform=waveform),
+        "genres": classifier.predict_top_k(spectrogram),
     }
 
 
