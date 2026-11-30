@@ -96,7 +96,8 @@ class MTGJamendoDataset(IterableDataset[tuple[torch.Tensor, torch.Tensor]]):
             raise ValueError("max_shards must be positive")
         self.split = split
         self.labels = labels
-        self.shard_ids = list(range(min(max_shards or shard_count, shard_count)))
+        self.shard_ids = list(range(shard_count))
+        self.max_shards = max_shards
         self.track_labels = read_split_labels(split, labels)
         self.audio_processor = audio_processor
         self.epoch = 0
@@ -106,7 +107,9 @@ class MTGJamendoDataset(IterableDataset[tuple[torch.Tensor, torch.Tensor]]):
 
     def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
         shard_ids = self.shard_ids.copy()
-        random.Random(42 + self.epoch).shuffle(shard_ids)
+        if self.max_shards is None:
+            random.Random(42 + self.epoch).shuffle(shard_ids)
+        usable_shards = 0
         for shard_id in shard_ids:
             archive_path = hf_hub_download(
                 repo_id=DATASET_ID,
@@ -115,13 +118,23 @@ class MTGJamendoDataset(IterableDataset[tuple[torch.Tensor, torch.Tensor]]):
                 token=get_hugging_face_token(),
             )
             with tarfile.open(archive_path, mode="r:*") as archive:
-                for member in archive:
-                    if not member.isfile() or Path(member.name).suffix.lower() != ".opus":
-                        continue
+                labeled_members = [
+                    member
+                    for member in archive
+                    if member.isfile()
+                    and Path(member.name).suffix.lower() == ".opus"
+                    and Path(member.name).stem in self.track_labels
+                ]
+                if not labeled_members:
+                    print(
+                        f"Skipping MTG-Jamendo {self.split} shard {shard_id}: "
+                        "no genre-labeled tracks"
+                    )
+                    continue
+                decoded_in_shard = 0
+                for member in labeled_members:
                     track_id = Path(member.name).stem
-                    target = self.track_labels.get(track_id)
-                    if target is None:
-                        continue
+                    target = self.track_labels[track_id]
                     audio_file = archive.extractfile(member)
                     if audio_file is None:
                         continue
@@ -137,7 +150,12 @@ class MTGJamendoDataset(IterableDataset[tuple[torch.Tensor, torch.Tensor]]):
                     finally:
                         if temporary_path is not None:
                             temporary_path.unlink(missing_ok=True)
+                    decoded_in_shard += 1
                     yield spectrogram, target
+                if decoded_in_shard:
+                    usable_shards += 1
+                    if self.max_shards is not None and usable_shards >= self.max_shards:
+                        break
 
 
 def build_ast_model(
@@ -199,8 +217,8 @@ def train(
     epochs: int = 3,
     batch_size: int = 4,
     learning_rate: float = 1e-5,
-    max_train_shards: int =1,
-    max_validation_shards: int=1,
+    max_train_shards: int | None = None,
+    max_validation_shards: int | None = None,
     model_name: str = DEFAULT_AST_MODEL,
 ) -> None:
     if epochs <= 0 or batch_size <= 0:
@@ -380,8 +398,16 @@ def main() -> None:
     train_parser.add_argument("--epochs", type=int, default=3)
     train_parser.add_argument("--batch-size", type=int, default=4)
     train_parser.add_argument("--learning-rate", type=float, default=1e-5)
-    train_parser.add_argument("--max-train-shards", type=int)
-    train_parser.add_argument("--max-validation-shards", type=int)
+    train_parser.add_argument(
+        "--max-train-shards",
+        type=int,
+        help="maximum number of genre-labeled training shards to use",
+    )
+    train_parser.add_argument(
+        "--max-validation-shards",
+        type=int,
+        help="maximum number of genre-labeled validation shards to use",
+    )
     train_parser.add_argument("--model-name", default=DEFAULT_AST_MODEL)
 
     classify_parser = subparsers.add_parser("classify", help="classify audio with the trained model")
