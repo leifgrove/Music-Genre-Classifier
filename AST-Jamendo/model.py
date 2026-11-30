@@ -86,7 +86,7 @@ class MTGJamendoDataset(IterableDataset[tuple[torch.Tensor, torch.Tensor]]):
         self,
         split: str,
         labels: tuple[str, ...],
-        feature_extractor,
+        audio_processor: AudioPreprocessor,
         max_shards: int | None = None,
     ) -> None:
         if split not in {"train", "val"}:
@@ -96,10 +96,9 @@ class MTGJamendoDataset(IterableDataset[tuple[torch.Tensor, torch.Tensor]]):
             raise ValueError("max_shards must be positive")
         self.split = split
         self.labels = labels
-        self.feature_extractor = feature_extractor
         self.shard_ids = list(range(min(max_shards or shard_count, shard_count)))
         self.track_labels = read_split_labels(split, labels)
-        self.audio_processor = AudioPreprocessor(AudioConfig())
+        self.audio_processor = audio_processor
         self.epoch = 0
 
     def set_epoch(self, epoch: int) -> None:
@@ -131,19 +130,14 @@ class MTGJamendoDataset(IterableDataset[tuple[torch.Tensor, torch.Tensor]]):
                         with tempfile.NamedTemporaryFile(suffix=".opus", delete=False) as audio:
                             temporary_path = Path(audio.name)
                             audio.write(audio_file.read())
-                        waveform = self.audio_processor.process_waveform(temporary_path).squeeze(0)
+                        spectrogram = self.audio_processor.process(temporary_path)
                     except (OSError, RuntimeError, ValueError) as exc:
                         print(f"Skipping undecodable MTG-Jamendo track {track_id}: {exc}")
                         continue
                     finally:
                         if temporary_path is not None:
                             temporary_path.unlink(missing_ok=True)
-                    features = self.feature_extractor(
-                        waveform.numpy(),
-                        sampling_rate=self.audio_processor.config.sample_rate,
-                        return_tensors="pt",
-                    )["input_values"].squeeze(0)
-                    yield features, target
+                    yield spectrogram, target
 
 
 def build_ast_model(
@@ -180,10 +174,10 @@ def evaluate(
     false_negatives = 0
     examples = 0
     with torch.no_grad():
-        for input_values, targets in loader:
-            input_values = input_values.to(device)
+        for spectrograms, targets in loader:
+            spectrograms = spectrograms.to(device)
             targets = targets.to(device)
-            outputs = model(input_values=input_values, labels=targets)
+            outputs = model(input_values=spectrograms, labels=targets)
             batch_size = targets.size(0)
             total_loss += float(outputs.loss.item()) * batch_size
             predictions = torch.sigmoid(outputs.logits) >= 0.5
@@ -230,11 +224,19 @@ def train(
         model_name,
         token=hf_token,
     )
+    audio_processor = AudioPreprocessor(
+        AudioConfig(
+            sample_rate=feature_extractor.sampling_rate,
+            n_mels=feature_extractor.num_mel_bins,
+            target_frames=feature_extractor.max_length,
+        ),
+        feature_extractor,
+    )
     train_dataset = MTGJamendoDataset(
-        "train", labels, feature_extractor, max_shards=max_train_shards
+        "train", labels, audio_processor, max_shards=max_train_shards
     )
     validation_dataset = MTGJamendoDataset(
-        "val", labels, feature_extractor, max_shards=max_validation_shards
+        "val", labels, audio_processor, max_shards=max_validation_shards
     )
     train_loader = DataLoader(train_dataset, batch_size=batch_size, num_workers=0)
     validation_loader = DataLoader(validation_dataset, batch_size=batch_size, num_workers=0)
@@ -249,11 +251,11 @@ def train(
         model.train()
         loss_sum = 0.0
         examples = 0
-        for input_values, targets in train_loader:
-            input_values = input_values.to(device)
+        for spectrograms, targets in train_loader:
+            spectrograms = spectrograms.to(device)
             targets = targets.to(device)
             optimizer.zero_grad(set_to_none=True)
-            outputs = model(input_values=input_values, labels=targets)
+            outputs = model(input_values=spectrograms, labels=targets)
             outputs.loss.backward()
             optimizer.step()
             batch_size_actual = targets.size(0)
@@ -317,6 +319,14 @@ class GenreClassifier:
             self.model_name,
             token=hf_token,
         )
+        self.audio_processor = AudioPreprocessor(
+            AudioConfig(
+                sample_rate=self.feature_extractor.sampling_rate,
+                n_mels=self.feature_extractor.num_mel_bins,
+                target_frames=self.feature_extractor.max_length,
+            ),
+            self.feature_extractor,
+        )
         self.model = build_ast_model(
             self.labels,
             self.model_name,
@@ -330,28 +340,26 @@ class GenreClassifier:
         self,
         spectrogram: torch.Tensor,
         k: int = 10,
-        waveform: torch.Tensor | None = None,
     ) -> list[tuple[str, float]]:
-        del spectrogram
         if not 1 <= k <= len(self.labels):
             raise ValueError(f"k must be between 1 and {len(self.labels)}")
-        if waveform is None:
-            raise ValueError("MTG-Jamendo classification requires the pipeline waveform")
-        waveform = waveform.detach().cpu()
-        if waveform.ndim == 3:
-            waveform = waveform[0]
-        if waveform.ndim == 2:
-            waveform = waveform.mean(dim=0)
-        if waveform.ndim != 1:
-            raise ValueError(f"expected a waveform tensor, got {tuple(waveform.shape)}")
-
-        inputs = self.feature_extractor(
-            waveform.numpy(),
-            sampling_rate=16_000,
-            return_tensors="pt",
+        if spectrogram.ndim != 2:
+            raise ValueError(
+                f"expected a 2D AST spectrogram, got {tuple(spectrogram.shape)}"
+            )
+        expected_shape = (
+            self.audio_processor.target_frames,
+            self.audio_processor.n_mels,
         )
+        if tuple(spectrogram.shape) != expected_shape:
+            raise ValueError(
+                f"expected an AST spectrogram with shape {expected_shape}, "
+                f"got {tuple(spectrogram.shape)}"
+            )
         with torch.no_grad():
-            logits = self.model(input_values=inputs["input_values"].to(self.device)).logits
+            logits = self.model(
+                input_values=spectrogram.unsqueeze(0).to(self.device)
+            ).logits
             probabilities = torch.sigmoid(logits)[0].cpu().numpy()
         indices = np.argsort(probabilities)[-k:][::-1]
         return [(self.labels[int(index)], float(probabilities[index])) for index in indices]
@@ -359,9 +367,8 @@ class GenreClassifier:
     def predict(
         self,
         spectrogram: torch.Tensor,
-        waveform: torch.Tensor | None = None,
     ) -> tuple[str, float]:
-        return self.predict_top_k(spectrogram, k=1, waveform=waveform)[0]
+        return self.predict_top_k(spectrogram, k=1)[0]
 
 
 def main() -> None:
@@ -395,12 +402,9 @@ def main() -> None:
         )
         return
 
-    processor = AudioPreprocessor(AudioConfig())
-    waveform = processor.process_waveform(args.audio)
     classifier = GenreClassifier(args.checkpoint)
-    for label, confidence in classifier.predict_top_k(
-        torch.empty(0), k=args.top_k, waveform=waveform
-    ):
+    spectrogram = classifier.audio_processor.process(args.audio)
+    for label, confidence in classifier.predict_top_k(spectrogram, k=args.top_k):
         print(f"{label}: {confidence:.4f}")
 
 

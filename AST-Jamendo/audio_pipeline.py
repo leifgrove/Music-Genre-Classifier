@@ -9,55 +9,73 @@ from typing import Iterable
 
 import torch
 import torchaudio
-from torchaudio import transforms as T
 
 
 SUPPORTED_EXTENSIONS = frozenset({".wav", ".mp3", ".flac", ".ogg", ".m4a", ".opus"})
+AST_FEATURE_MEAN = -4.2677393
+AST_FEATURE_STD = 4.5689974
+AST_FEATURE_FRAMES = 1024
 
 
 @dataclass(frozen=True)
 class AudioConfig:
-    """Parameters shared by every example in a classification dataset."""
+    """Parameters shared by AST log-mel spectrogram preprocessing."""
 
     sample_rate: int = 16_000
     duration_seconds: float = 10.0
-    n_fft: int = 1024
-    hop_length: int = 512
+    frame_length_ms: float = 25.0
+    frame_shift_ms: float = 10.0
     n_mels: int = 128
-
-    @property
-    def target_frames(self) -> int:
-        return 1 + int(self.sample_rate * self.duration_seconds // self.hop_length)
+    target_frames: int = AST_FEATURE_FRAMES
 
 
 class AudioPreprocessor:
-    """Load untrusted audio and convert it to a fixed-size log-mel tensor."""
+    """Decode audio and convert it to AST-compatible log-mel features."""
 
-    def __init__(self, config: AudioConfig | None = None) -> None:
+    def __init__(self, config: AudioConfig | None = None, feature_extractor=None) -> None:
         self.config = config or AudioConfig()
         if self.config.sample_rate <= 0 or self.config.duration_seconds <= 0:
             raise ValueError("sample_rate and duration_seconds must be positive")
-        if self.config.n_fft <= 0 or self.config.hop_length <= 0:
-            raise ValueError("n_fft and hop_length must be positive")
-        if self.config.n_mels <= 0:
-            raise ValueError("n_mels must be positive")
-        self._mel_spectrogram = T.MelSpectrogram(
-            sample_rate=self.config.sample_rate,
-            n_fft=self.config.n_fft,
-            hop_length=self.config.hop_length,
-            n_mels=self.config.n_mels,
-            power=2.0,
-            norm="slaney",
-            mel_scale="htk",
+        if self.config.frame_length_ms <= 0 or self.config.frame_shift_ms <= 0:
+            raise ValueError("frame_length_ms and frame_shift_ms must be positive")
+        if self.config.n_mels <= 0 or self.config.target_frames <= 0:
+            raise ValueError("n_mels and target_frames must be positive")
+        self.n_mels = getattr(feature_extractor, "num_mel_bins", self.config.n_mels)
+        self.target_frames = getattr(
+            feature_extractor, "max_length", self.config.target_frames
         )
-        self._to_db = T.AmplitudeToDB(stype="power", top_db=80.0)
+        self.feature_mean = getattr(feature_extractor, "mean", AST_FEATURE_MEAN)
+        self.feature_std = getattr(feature_extractor, "std", AST_FEATURE_STD)
+        self.do_normalize = getattr(feature_extractor, "do_normalize", True)
+        extractor_sample_rate = getattr(feature_extractor, "sampling_rate", self.config.sample_rate)
+        if self.config.sample_rate != extractor_sample_rate:
+            raise ValueError(
+                f"sample_rate must match the AST feature extractor ({extractor_sample_rate})"
+            )
 
     def process(self, path: Path) -> torch.Tensor:
-        """Return a ``[1, n_mels, target_frames]`` log-mel spectrogram."""
+        """Return a normalized AST spectrogram with shape ``[target_frames, n_mels]``."""
         waveform = self.process_waveform(path)
+        return self.to_spectrogram(waveform)
+
+    def to_spectrogram(self, waveform: torch.Tensor) -> torch.Tensor:
+        """Convert a mono waveform at the configured rate to AST model features."""
         with torch.no_grad():
-            spectrogram = self._to_db(self._mel_spectrogram(waveform))
-        return self._fit_time_axis(spectrogram)
+            spectrogram = torchaudio.compliance.kaldi.fbank(
+                waveform,
+                sample_frequency=self.config.sample_rate,
+                frame_length=self.config.frame_length_ms,
+                frame_shift=self.config.frame_shift_ms,
+                window_type="hanning",
+                num_mel_bins=self.n_mels,
+            )
+            spectrogram = self._fit_time_axis(spectrogram)
+            if self.do_normalize:
+                spectrogram = (spectrogram - self.feature_mean) / (
+                    self.feature_std * 2
+                )
+        
+        return spectrogram
 
     def process_waveform(self, path: Path) -> torch.Tensor:
         """Return a normalized mono waveform at the pipeline sample rate."""
@@ -93,11 +111,13 @@ class AudioPreprocessor:
         return waveform
 
     def _fit_time_axis(self, spectrogram: torch.Tensor) -> torch.Tensor:
-        target = self.config.target_frames
-        if spectrogram.shape[-1] > target:
-            return spectrogram[..., :target]
-        if spectrogram.shape[-1] < target:
-            return torch.nn.functional.pad(spectrogram, (0, target - spectrogram.shape[-1]))
+        target = self.target_frames
+        if spectrogram.shape[0] > target:
+            return spectrogram[:target]
+        if spectrogram.shape[0] < target:
+            return torch.nn.functional.pad(
+                spectrogram, (0, 0, 0, target - spectrogram.shape[0])
+            )
         return spectrogram
 
 

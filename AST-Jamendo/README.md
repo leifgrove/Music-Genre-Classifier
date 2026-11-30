@@ -29,14 +29,16 @@ python audio_pipeline.py ./uploads ./processed --recursive
 
 Supported formats are WAV, MP3, FLAC, OGG, M4A, and OPUS. Audio is decoded with
 torchaudio, converted to mono, resampled to 16 kHz, peak-normalized, and
-center-cropped or zero-padded to 10 seconds. Each output `.pt` file contains:
+center-cropped or zero-padded to 10 seconds. The pipeline then creates the
+normalized 128-bin log-mel filter-bank spectrogram expected by AST. Each output
+`.pt` file contains:
 
-- `spectrogram`: a `[1, 128, 313]` log-mel tensor
+- `spectrogram`: a `[1024, 128]` AST spectrogram
 - `source`: the source path relative to the input directory
 - `config`: the preprocessing parameters
 
-The fixed shape lets a classifier batch examples without additional padding.
-Use `--sample-rate`, `--duration`, and `--max-bytes` to adjust the defaults.
+The fixed shape lets AST batch examples without additional padding. Use
+`--sample-rate`, `--duration`, and `--max-bytes` to adjust preprocessing.
 
 ## Run the web interface
 
@@ -82,21 +84,3 @@ python model.py classify path/to/audio.wav --top-k 10
 An internet connection or a populated Hugging Face cache is required for the
 dataset shards and pretrained AST weights. Start `app.py` after the checkpoint
 has been created.
-
-## Train on GTZAN
-
-`model2.py` fine-tunes AST as a single-label classifier on a local GTZAN
-directory. Point it at either the `genres/` or `genres_original/` directory,
-or its parent directory;
-each genre folder should contain its audio files (`.au`, `.wav`, `.mp3`, `.flac`,
-or `.ogg`):
-
-```bash
-python model2.py train path/to/GTZAN --epochs 10 --batch-size 4
-python model2.py classify path/to/audio.wav
-```
-
-Training saves the best validation-accuracy checkpoint as `gtzan_ast.pt`.
-Training and validation clips are split per genre using a fixed seed by default;
-set `--validation-fraction` or `--seed` to change the split. Pretrained AST
-weights are downloaded from Hugging Face if they are not already cached.
