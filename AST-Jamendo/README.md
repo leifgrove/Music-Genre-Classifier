@@ -69,7 +69,8 @@ python model.py train --checkpoint mtg_jamendo_ast.pt --epochs 3
 The audio is stored in 200 training and 22 validation tar shards. Full training
 downloads those shards from Hugging Face and may require hundreds of gigabytes
 of disk space and substantial time. For a smoke run, limit downloads to the
-first shard of each split (roughly 1 GB combined):
+first genre-labeled shard of each split (roughly 1 GB combined). Shards without
+genre annotations are skipped:
 
 ```bash
 python model.py train --epochs 1 --max-train-shards 1 --max-validation-shards 1
