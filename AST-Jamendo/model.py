@@ -1,4 +1,5 @@
 """Fine-tune AST on MTG-Jamendo genre tags and classify audio."""
+"""Code written by Leif Grove with Copilot to assist"""
 
 from __future__ import annotations
 

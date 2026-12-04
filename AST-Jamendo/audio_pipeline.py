@@ -1,5 +1,5 @@
 """Prepare user-submitted audio files for music classification."""
-
+"""Code written by Leif A. Grove and Copilot was used to correct errors and assist$"""
 from __future__ import annotations
 
 import argparse

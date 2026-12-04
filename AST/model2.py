@@ -1,4 +1,5 @@
 """Fine-tune AST on the folder-based GTZAN music genre dataset."""
+"""Code written by Leif Grove with Copilot to assist"""
 
 from __future__ import annotations
 
